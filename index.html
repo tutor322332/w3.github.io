@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>for_each vs count in Terraform</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root {
+  color-scheme: light;
+  --bg: #F6F7F9;
+  --fg: #1A2230;
+  --muted: #566073;
+  --rule: #D5DAE2;
+  --code-bg: #E9ECF2;
+  --accent: #5B3FD9;
+  box-sizing: border-box;
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #12151B;
+    --fg: #E6E9EF;
+    --muted: #9AA4B5;
+    --rule: #2A303B;
+    --code-bg: #1B2029;
+    --accent: #A89AFF;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #12151B;
+  --fg: #E6E9EF;
+  --muted: #9AA4B5;
+  --rule: #2A303B;
+  --code-bg: #1B2029;
+  --accent: #A89AFF;
+}
+html { scroll-padding-top: env(safe-area-inset-top, 0px); }
+*, *::before, *::after { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 400 1.0625rem/1.65 "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+main { max-width: 44rem; margin: 0 auto; padding: 3.5rem 1.25rem 5rem; }
+h1 { font-size: 2.1rem; line-height: 1.2; font-weight: 600; letter-spacing: -0.01em; margin: 0 0 2rem; }
+h2 { font-size: 1.35rem; line-height: 1.3; font-weight: 600; margin: 3rem 0 0.75rem; }
+p { margin: 0 0 1rem; }
+ul { margin: 0 0 1rem; padding-left: 1.25rem; }
+li { margin-bottom: 0.4rem; }
+code, pre { font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+code { font-size: 0.88em; background: var(--code-bg); padding: 0.1em 0.35em; border-radius: 3px; }
+pre {
+  background: var(--code-bg);
+  border-left: 3px solid var(--accent);
+  margin: 0 0 1.25rem;
+  padding: 0.9rem 1rem;
+  overflow-x: auto;
+  font-size: 0.85rem;
+  line-height: 1.55;
+  max-width: 100%;
+}
+pre code { background: none; padding: 0; font-size: inherit; }
+.scroll { overflow-x: auto; margin: 0 0 1.25rem; }
+table { border-collapse: collapse; width: 100%; min-width: 34rem; font-size: 0.95rem; }
+th, td { text-align: left; vertical-align: top; padding: 0.55rem 0.8rem 0.55rem 0; border-bottom: 1px solid var(--rule); }
+th { font-weight: 600; border-bottom: 2px solid var(--fg); }
+td:first-child { color: var(--muted); white-space: nowrap; }
+@media (max-width: 480px) { h1 { font-size: 1.75rem; } main { padding-top: 2.25rem; } }
+</style>
+</head>
+<body>
+<main>
+<h1>for_each vs count in Terraform</h1>
+
+<p>Both meta-arguments create multiple instances of a resource or module from one block. They differ in how each instance is identified in state, and that difference determines how safely the configuration handles change.</p>
+
+<h2>Behavior</h2>
+<p><code>count</code> takes a whole number and creates that many instances, addressed by integer index. <code>count.index</code> is available inside the block.</p>
+
+<pre><code>resource "aws_instance" "web" {
+  count         = length(var.names)
+  ami           = var.ami
+  instance_type = "t3.small"
+  tags          = { Name = var.names[count.index] }
+}
+# state addresses: aws_instance.web[0], aws_instance.web[1], ...</code></pre>
+
+<p><code>for_each</code> takes a map or a set of strings and creates one instance per element, addressed by key. <code>each.key</code> and <code>each.value</code> are available inside the block. For a set, both are the same string.</p>
+
+<pre><code>locals {
+  servers = {
+    api    = "t3.small"
+    worker = "t3.medium"
+  }
+}
+
+resource "aws_instance" "web" {
+  for_each      = local.servers
+  ami           = var.ami
+  instance_type = each.value
+  tags          = { Name = each.key }
+}
+# state addresses: aws_instance.web["api"], aws_instance.web["worker"]</code></pre>
+
+<p>A single block cannot use both arguments.</p>
+
+<h2>Index shifting with count</h2>
+<p>Because <code>count</code> identifies instances by position, removing an element from the middle of a list renumbers every element after it. Given <code>["api", "worker", "cron"]</code>, removing <code>"worker"</code> produces:</p>
+
+<pre><code>aws_instance.web[1]  ~ update in-place   (Name: "worker" -&gt; "cron")
+aws_instance.web[2]  - destroy</code></pre>
+
+<p>Terraform does not remove the <code>worker</code> instance. It reconfigures instance 1 to be <code>cron</code> and destroys the original <code>cron</code>. If the changed argument forces replacement (for example <code>ami</code> or <code>subnet_id</code>), instance 1 is destroyed and recreated as well. With a dozen elements and an edit near the front, most of the collection is affected.</p>
+
+<p>With <code>for_each</code>, removing the <code>worker</code> key destroys only <code>aws_instance.web["worker"]</code>. Other instances keep their addresses and are untouched.</p>
+
+<h2>Constraints on for_each</h2>
+<ul>
+  <li>Input must be a map or a set of strings. A list must be converted with <code>toset()</code>, which drops duplicates, or reshaped into a map with a <code>for</code> expression.</li>
+  <li>The keys must be known at plan time. Values may be unknown.</li>
+  <li>Sensitive values, or values derived from them, cannot be used as the <code>for_each</code> argument.</li>
+</ul>
+
+<p><code>count</code> must also be known at plan time, but it only needs a number, so it fails less often. The typical <code>for_each</code> failure is building keys from attributes of a resource created in the same apply:</p>
+
+<pre><code># Error: The "for_each" set includes values derived from resource
+# attributes that cannot be determined until apply
+resource "aws_route_table_association" "private" {
+  for_each       = toset(aws_subnet.private[*].id)
+  subnet_id      = each.value
+  route_table_id = aws_route_table.private.id
+}</code></pre>
+
+<p>Subnet IDs are unknown until the subnets exist. Key the loop on something known, such as the keys of the upstream <code>for_each</code> resource:</p>
+
+<pre><code>resource "aws_route_table_association" "private" {
+  for_each       = aws_subnet.private   # map keyed by the subnets' own for_each keys
+  subnet_id      = each.value.id
+  route_table_id = aws_route_table.private.id
+}</code></pre>
+
+<h2>Conditional creation</h2>
+<p>For an optional resource, <code>count</code> with a 0 or 1 value is the idiomatic form:</p>
+
+<pre><code>resource "aws_s3_bucket" "logs" {
+  count  = var.enable_logging ? 1 : 0
+  bucket = "${var.name}-logs"
+}
+
+output "logs_bucket" {
+  value = one(aws_s3_bucket.logs[*].id)   # null when count = 0
+}</code></pre>
+
+<p><code>for_each</code> can do the same with an empty collection (<code>var.enabled ? { main = true } : {}</code>), but the result is no clearer, and references then need a key. Use <code>count</code> for toggles.</p>
+
+<h2>Referencing instances</h2>
+<div class="scroll">
+<table>
+<thead>
+<tr><th></th><th><code>count</code></th><th><code>for_each</code></th></tr>
+</thead>
+<tbody>
+<tr><td>Input</td><td>whole number</td><td>map or set of strings</td></tr>
+<tr><td>Iterator</td><td><code>count.index</code></td><td><code>each.key</code>, <code>each.value</code></td></tr>
+<tr><td>Instance address</td><td><code>web[0]</code></td><td><code>web["api"]</code></td></tr>
+<tr><td>Remove one item</td><td>later indexes shift</td><td>only that key is affected</td></tr>
+<tr><td>Single instance</td><td><code>web[0].id</code></td><td><code>web["api"].id</code></td></tr>
+<tr><td>All instances</td><td><code>web[*].id</code></td><td><code>values(web)[*].id</code>, or a <code>for</code> expression</td></tr>
+<tr><td>Optional resource</td><td><code>0</code> or <code>1</code></td><td>empty map or set</td></tr>
+<tr><td>Dynamic blocks</td><td>not supported</td><td>the only iteration argument (<code>dynamic</code> uses <code>for_each</code>)</td></tr>
+</tbody>
+</table>
+</div>
+
+<p><code>for_each</code> resources are objects keyed by instance key, so <code>{ for k, v in aws_instance.web : k =&gt; v.private_ip }</code> yields a map you can pass straight to an output or another resource.</p>
+
+<h2>Migrating from count to for_each</h2>
+<p>Changing the argument alone makes Terraform destroy the indexed instances and create new keyed ones. Use <code>moved</code> blocks (Terraform 1.1+) to rewrite the state addresses instead:</p>
+
+<pre><code>moved {
+  from = aws_instance.web[0]
+  to   = aws_instance.web["api"]
+}
+
+moved {
+  from = aws_instance.web[1]
+  to   = aws_instance.web["worker"]
+}</code></pre>
+
+<p>Run <code>terraform plan</code> and confirm it reports the moves and no create or destroy actions before applying. On older versions, use <code>terraform state mv</code> with the same addresses.</p>
+
+<h2>Choosing</h2>
+<ul>
+  <li>Use <code>count</code> for a 0/1 toggle, or for a fixed number of interchangeable instances that nothing refers to individually.</li>
+  <li>Use <code>for_each</code> whenever instances have identities, when they come from a collection that can change, or when they differ in configuration.</li>
+  <li>Prefer a map over a set when each instance needs more than a name; the values carry per-instance settings.</li>
+  <li>If you are indexing into a list with <code>count.index</code> to look up per-instance settings, convert the list to a map and use <code>for_each</code>.</li>
+</ul>
+</main>
+</body>
+</html>
